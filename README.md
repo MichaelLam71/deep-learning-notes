@@ -22,7 +22,7 @@ pip install -r requirements.txt
 
 | # | Lecture | Code-along | Rebuild | Exercises |
 |---|---|---|---|---|
-| 1 | micrograd | ☐ | ☐ | ☐ |
+| 1 | micrograd | ✅ | ☐ | ☐ |
 | 2 | makemore: bigram | ☐ | ☐ | ☐ |
 | 3 | makemore: MLP | ☐ | ☐ | ☐ |
 | 4 | makemore: activations & BatchNorm | ☐ | ☐ | ☐ |
