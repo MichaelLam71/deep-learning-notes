@@ -11,12 +11,15 @@ vocab_size = len(chars)
 
 #Hyperparameters
 torch.manual_seed(1337)
-batch_size = 32
-block_size = 8
-embedding_size = 32
-max_iters = 10000
+batch_size = 64 #Parallel examples processed
+block_size = 256 #context size
+n_embed = 384 #Features per characters
+max_iters = 5000
 eval_iters = 200
+n_head = 6
+n_block = 6
 lr = 1e-3
+dropout = 0.2
 device = 'mps' if torch.mps.is_available() else 'cpu'
 
 #Tokenizer
@@ -39,12 +42,14 @@ def get_batch(split):
     y = torch.stack([data[i+1:i + block_size + 1] for i in ix])
     return x.to(device), y.to(device)
 
+
 class Head(nn.Module):
     def __init__(self, head_size):
         super().__init__()
-        self.query = nn.Linear(embedding_size, head_size, bias = False)
-        self.key = nn.Linear(embedding_size, head_size, bias = False)
-        self.value = nn.Linear(embedding_size, head_size, bias = False)
+        self.query = nn.Linear(n_embed, head_size, bias = False)
+        self.key = nn.Linear(n_embed, head_size, bias = False)
+        self.value = nn.Linear(n_embed, head_size, bias = False)
+        self.dropout = nn.Dropout(dropout)
         self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size))) #belongs to model (moves to device), but don't train
 
     def forward(self, x):
@@ -53,40 +58,50 @@ class Head(nn.Module):
         wei = q @ k.transpose(-1, -2) * k.shape[-1] ** -0.5   # (B, T, T) affinities, scaled by 1/sqrt(head_size)
         wei = torch.masked_fill(wei, self.tril[:T, :T] == 0, float('-inf'))   # (B, T, T) block the future
         wei = F.softmax(wei, dim=-1)                          # (B, T, T) each row sums to 1
+        wei = self.dropout(wei)                               # Shuts-off some random neurons during each pass to prevent overfitting
         out = wei @ v                                         # (B, T, head_size) weighted mix of past values
         return out
     
 class MultiHeadAttention(nn.Module):
-    def __init__(self, num_heads, head_size):
+    def __init__(self, n_head, head_size):
         super().__init__()
-        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)]) #nn.ModuleList holds submodules in a list, so they are actually trained
-        self.projection = nn.Linear(head_size * num_heads, embedding_size)
+        self.heads = nn.ModuleList([Head(head_size) for _ in range(n_head)]) #nn.ModuleList holds submodules in a list, so they are actually trained
+        self.projection = nn.Linear(head_size * n_head, n_embed)
+        self.dropout = nn.Dropout(dropout)
     def forward(self, x):
         #.cat() is like .extend()
-        out = torch.cat([h(x) for h in self.heads], dim = -1) #[B, T, head_size * num_heads]
+        out = torch.cat([h(x) for h in self.heads], dim = -1) #[B, T, head_size * n_head]
         out = self.projection(out) #Allow heads to mix
+        out = self.dropout(out)
         return out
 
 class FeedForward(nn.Module): #Lets the model think about info gathered after attention
     def __init__(self):
         super().__init__()
-        self.ffwd = nn.Linear(embedding_size, embedding_size)
+        self.l1 = nn.Linear(n_embed, n_embed)
+        self.l2 = nn.Linear(n_embed, n_embed)
         self.relu = nn.ReLU()
+        self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
-        x = self.ffwd(x)
+        x = self.l1(x)
         x = self.relu(x)
+        x = self.l2(x)
+        x = self.dropout(x)
         return x
 
 class Block(nn.Module):
-    def __init__(self, embedding_size, num_heads):
+    def __init__(self, n_embed, n_head):
         super().__init__()
-        head_size = embedding_size // num_heads
-        self.sa_head = MultiHeadAttention(num_heads, head_size)
+        head_size = n_embed // n_head
+        self.sa_head = MultiHeadAttention(n_head, head_size)
         self.ffwd = FeedForward()
+        self.ln1 = nn.LayerNorm(n_embed)
+        self.ln2 = nn.LayerNorm(n_embed)
+
     def forward(self, x):
-        x = x + self.sa_head(x) #Residual connection
-        x = x + self.ffwd(x) #Residual connection
+        x = x + self.sa_head(self.ln1(x)) #Residual connection
+        x = x + self.ffwd(self.ln2(x)) #Residual connection
         return x
 
 ''' Note
@@ -97,16 +112,14 @@ class Block(nn.Module):
 
 
 
-class BigramLanguageModel(nn.Module):
+class GPT(nn.Module):
     def __init__(self):
         super().__init__()
-        self.token_embedding_table = nn.Embedding(vocab_size, embedding_size)
-        self.position_embedding_table = nn.Embedding(block_size, embedding_size)
-        self.blocks = nn.Sequential(Block(embedding_size = embedding_size, num_heads = 4),
-                                    Block(embedding_size = embedding_size, num_heads = 4),
-                                    Block(embedding_size = embedding_size, num_heads = 4),
-                                    Block(embedding_size = embedding_size, num_heads = 4))
-        self.lm_head = nn.Linear(embedding_size, vocab_size) 
+        self.token_embedding_table = nn.Embedding(vocab_size, n_embed)
+        self.position_embedding_table = nn.Embedding(block_size, n_embed)
+        self.blocks = nn.Sequential(*[Block(n_embed = n_embed, n_head = n_head) for _ in range(n_block)])
+        self.ln_f = nn.LayerNorm(n_embed)
+        self.lm_head = nn.Linear(n_embed, vocab_size) 
 
     def forward(self, idx, target = None):
         B, T = idx.shape
@@ -115,6 +128,7 @@ class BigramLanguageModel(nn.Module):
         pos_emb = self.position_embedding_table(torch.arange(T, device = device)) #(T, C)
         x = tok_emb + pos_emb #(B,T,C)
         x = self.blocks(x)
+        x = self.ln_f(x)
         logits = self.lm_head(x) #(B, T, vocab_size)
 
         if target is None:
@@ -137,48 +151,6 @@ class BigramLanguageModel(nn.Module):
         return idx #[B, T+1]
 
 
-
-
-Model = BigramLanguageModel()
-Model.to(device)
-
-
-optimizer = torch.optim.AdamW(Model.parameters(), lr)
-
-
-#takes eval_iters number of batches, calculates loss, then average
-@torch.no_grad()
-def estimate_loss(eval_iters = eval_iters):
-    Model.eval() #Doesn't affect model
-    out = {} #estimated loss for train and test splits
-    splits = ['train', 'test']
-    for split in splits:
-        losses = torch.zeros(eval_iters)
-        for i in range(eval_iters):
-            X, Y = get_batch(split)
-            _, loss = Model(X, Y)
-            losses[i] = loss.item()
-        out[split] = losses.mean().item()
-    Model.train()
-    return out
-        
-
-for iter in range(max_iters):
-    xb, yb = get_batch('train')
-    logits, loss = Model(xb, yb)
-
-    optimizer.zero_grad()
-    loss.backward()
-    optimizer.step()
-    if iter % 500 == 0:
-        l = estimate_loss()
-        print(f"step {iter}: train {l['train']:.4f}, val {l['test']:.4f}")
-
-#Generate text
-
-idx = torch.zeros((1, 1), dtype = torch.int64, device = device)
-out = Model.generate(idx, 300).tolist()[0]
-print(decode(out))
 
 
 
