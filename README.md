@@ -1,14 +1,23 @@
-# Neural Networks: Zero to Hero
+# Deep Learning from Scratch
 
-My work through Andrej Karpathy's [Neural Networks: Zero to Hero](https://karpathy.ai/zero-to-hero.html) course, building neural networks from scratch, from backpropagation up to a GPT.
+My code and notes from working through Andrej Karpathy's [Neural Networks: Zero to Hero](https://karpathy.ai/zero-to-hero.html), building up from backpropagation to GPT-2.
 
-For each lecture I code along, then rebuild the main idea from a blank file without the video, then run my own experiments.
+<div align="center">
+<img src="07-gpt/images/gpt-architecture.png" width="420" alt="The GPT architecture built in lecture 7">
+</div>
 
-## Structure
+## What's here
 
-Each lecture folder contains:
-- `lecture.ipynb`: code-along, exercises, and experiments
-- `rebuild.py`: rebuilt from scratch without the video
+| Topic | What I built | Result |
+|---|---|---|
+| [Backpropagation](01-micrograd) | A small automatic differentiation engine | |
+| [Bigram model](02-makemore-bigram) | Generates names one character at a time | |
+| [MLP](03-makemore-mlp) | Neural network language model | dev loss 2.17 |
+| [Initialisation and BatchNorm](04-makemore-batchnorm) | Why deep networks fail to train, and how to fix it | dev loss 2.11 |
+| [GPT](07-gpt) | A 10.8M parameter transformer trained on Shakespeare | val loss 1.48 |
+| [GPT-2](09-gpt2) | The 124M architecture, running OpenAI's weights | in progress |
+
+I also rebuilt a small GPT from the architecture diagram, with some hints: [`rebuild.py`](07-gpt/rebuild.py). The [lecture 7 notebook](07-gpt/lecture7.ipynb) has my own tests of dropout, residual connections and attention.
 
 ## Setup
 
@@ -16,21 +25,10 @@ Each lecture folder contains:
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+
+mkdir -p data
+curl -o data/names.txt https://raw.githubusercontent.com/karpathy/makemore/master/names.txt
+curl -o data/tiny-shakespeare.txt https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
 ```
 
-## Progress
-
-| # | Lecture | Code-along | Rebuild | Exercises |
-|---|---|---|---|---|
-| 1 | micrograd | ✅ | ☐ | ☐ |
-| 2 | makemore: bigram | ☐ | ☐ | ☐ |
-| 3 | makemore: MLP | ☐ | ☐ | ☐ |
-| 4 | makemore: activations & BatchNorm | ☐ | ☐ | ☐ |
-| 5 | backprop ninja | ☐ | ☐ | ☐ |
-| 6 | WaveNet | ☐ | ☐ | ☐ |
-| 7 | GPT | ☐ | ☐ | ☐ |
-| 8 | GPT tokenizer | ☐ | ☐ | ☐ |
-
-## Key takeaways
-
-(Added as I finish each lecture.)
+Run each script from inside its own folder.
