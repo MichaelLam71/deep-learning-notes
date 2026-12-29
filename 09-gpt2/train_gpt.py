@@ -49,7 +49,7 @@ class CausalSelfAttention(nn.Module):
         self.c_attn = nn.Linear(self.n_embd, 3 * self.n_embd)
         self.c_proj = nn.Linear(self.n_embd, self.n_embd) #mixes head results
         self.c_proj.NANOGPT_SCALE_INIT = 1
-        self.register_buffer('bias', torch.tril(torch.ones((config.block_size, config.block_size))))
+        #self.register_buffer('bias', torch.tril(torch.ones((config.block_size, config.block_size)))) #Not needed after flash attention
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, C = x.shape
@@ -60,10 +60,22 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_head, head_size).transpose(1, 2) # (B, num_head, T, head_size)
         v = v.view(B, T, self.n_head, head_size).transpose(1, 2) # (B, num_head, T, head_size)
 
+        '''STANDARD ATTENTION
         att = q @ k.transpose(-1, -2) * head_size ** -0.5        # (B, num_head, T, T)
         att = torch.masked_fill(att, self.bias[:T, :T] == 0, float('-inf')) 
         att = torch.softmax(att, -1)
         att = att @ v                                            # (B, num_head, T, head_size)
+
+        - This is slow because T, T is very large.
+        - It has to take many trips from on-chip memory and HBM on GPU
+        '''
+
+
+        att = F.scaled_dot_product_attention(q, k, v, is_causal = True) #is_causal does the masking
+        '''FLASH ATTENTION
+        - Flash attention never stores T, T. Computes attention using on-chip memory using running soft-max
+        - This can't be done by a compiler since it's different algorithmically. 130ms -> 96ms
+        '''
         att = att.transpose(1, 2).contiguous().view(B, T, C)     # Combine heads(B, T, num_head, head_size) -> (B, T, C)
         out = self.c_proj(att)                                   # Mix heads
         return out
@@ -107,7 +119,7 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean = 0.0, std = std)
 
-    def forward(self, idx, targets = None): #y is (B, T)
+    def forward(self, idx, targets = None): #targets is (B, T)
         B, T = idx.shape
         assert T <= self.config.block_size
         token_emb = self.transformer.wte(idx)
@@ -216,10 +228,22 @@ T = 256
 total_batch_size = B * T * 4 #2**19
 assert total_batch_size % (B * T) == 0
 grad_accum_steps = total_batch_size // (B * T)
-torch.set_float32_matmul_precision('high') #Uses TF32, 10 mantissa bits. Less precise than default FP32
+ 
+
 
 Loader = DataLoader(B, T)
-model = GPT(GPTConfig()).to(device)
+model = GPT(GPTConfig(vocab_size = 50304)) #+47 to get 50304, a much nicer number. Model learns to give extra tokens near-zero probability. (96ms -> 93ms)
+model.to(device)
+if device == 'cuda':
+    model = torch.compile(model) 
+    # Reads the whole forward pass first, then fuses small operations into one kernel each,
+    # so data goes to and from GPU memory fewer times. Also cuts Python overhead.
+    # First step is slow (compiling). 300 ms -> 130 ms per step.
+
+    torch.set_float32_matmul_precision('high')
+    # - Tensors stay FP32. Matmul in TF32
+    # - Uses TF32, 10 mantissa bits. Less precise than default FP32.
+    # - 1000ms -> 330ms
 
 '''Model Training (Reproduced from details in gpt3 paper)
 - Linear warmup + cosine decay LR
@@ -255,38 +279,24 @@ for step in range(max_steps):
     #accumulate gradients
     for i in range(grad_accum_steps):
         x, y = Loader.get_batch()
-        logits, loss = model(x, y)
+        with torch.autocast(device_type = device, dtype = torch.bfloat16, enabled = (device == 'cuda')): 
+        #matmul in bfloat16 (7 mantissa bits), weights stay FP32. 330ms -> 300ms
+            logits, loss = model(x, y)
         loss = loss / grad_accum_steps
         loss_accum += loss.detach()
         loss.backward()
     norm = nn.utils.clip_grad_norm_(model.parameters(), 1.0) #prevent model getting shocked by large gradients
     optimizer.step()
-    torch.mps.synchronize()
+    if device == 'cuda':
+        torch.cuda.synchronize()
+    elif device == 'mps':
+        torch.mps.synchronize()
     t1 = time.time()
     dt = (t1 - t0) * 1000
     tokens_per_sec = (B * T * grad_accum_steps) / (t1 - t0)
     print(f'step {step} | loss: {loss_accum.item():.4f} | norm: {norm.item():.2f} | dt: {dt:.0f} ms | tok/s: {tokens_per_sec:.0f}')
 
     
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 '''
