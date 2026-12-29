@@ -2,8 +2,19 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import tiktoken
+import math
+import inspect
+import time
 
-device = 'mps' if torch.mps.is_available() else 'cpu'
+torch.manual_seed(1337)
+if torch.cuda.is_available():
+    device = 'cuda'
+elif torch.backends.mps.is_available():
+    device = 'mps'
+else:
+    device = 'cpu'
+print(f'using device: {device}')
 
 @dataclass
 class GPTConfig:
@@ -19,7 +30,7 @@ class MLP(nn.Module):
         self.c_fc = nn.Linear(config.n_embd, 4*  config.n_embd)
         self.gelu = nn.GELU(approximate = 'tanh')
         self.c_proj = nn.Linear(4 * config.n_embd, config.n_embd)
-
+        self.c_proj.NANOGPT_SCALE_INIT = 1
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.c_fc(x)
         x = self.gelu(x)
@@ -37,6 +48,7 @@ class CausalSelfAttention(nn.Module):
         #key, query, value in one tensor
         self.c_attn = nn.Linear(self.n_embd, 3 * self.n_embd)
         self.c_proj = nn.Linear(self.n_embd, self.n_embd) #mixes head results
+        self.c_proj.NANOGPT_SCALE_INIT = 1
         self.register_buffer('bias', torch.tril(torch.ones((config.block_size, config.block_size))))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -55,12 +67,6 @@ class CausalSelfAttention(nn.Module):
         att = att.transpose(1, 2).contiguous().view(B, T, C)     # Combine heads(B, T, num_head, head_size) -> (B, T, C)
         out = self.c_proj(att)                                   # Mix heads
         return out
-
-
-    
-
-
-
 
 class Block(nn.Module):
     def __init__(self, config: GPTConfig):
@@ -83,9 +89,25 @@ class GPT(nn.Module):
                                               wpe = nn.Embedding(config.block_size, config.n_embd),                 #Word position embeddings
                                               h = nn.ModuleList(Block(self.config) for _ in range(config.n_layer)), #Blocks
                                               ln_f = nn.LayerNorm(config.n_embd)))                                  #Layer Norm
-        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias = False)
+        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias = False)                                    #Dominant matrix multiplication (slowest)
 
-    def forward(self, idx):
+        #Parameter sharing scheme
+        self.transformer.wte.weight = self.lm_head.weight
+
+        #Initialization
+        self.apply(self._init_weights)
+    def _init_weights(self, module):
+        std = 0.02
+        if hasattr(module, 'NANOGPT_SCALE_INIT'):    #Residual connection init
+            std *= (2 * self.config.n_layer) ** -0.5 #2 times because there are 2 per block 
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean = 0.0, std = std)
+            if module.bias is not None: 
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean = 0.0, std = std)
+
+    def forward(self, idx, targets = None): #y is (B, T)
         B, T = idx.shape
         assert T <= self.config.block_size
         token_emb = self.transformer.wte(idx)
@@ -94,8 +116,13 @@ class GPT(nn.Module):
         for block in self.transformer.h:
             x = block(x)
         x = self.transformer.ln_f(x)
-        logits = self.lm_head(x)
-        return logits
+        logits = self.lm_head(x) #(B, T, vocab_size)
+
+        if targets is None:
+            loss = None
+        else:
+            loss = F.cross_entropy(logits.transpose(-1, -2), targets)
+        return logits, loss
 
     # from_pretrained is from Karpathy's build-nanogpt: https://github.com/karpathy/build-nanogpt
     @classmethod
@@ -144,10 +171,125 @@ class GPT(nn.Module):
                 assert sd_hf[k].shape == sd[k].shape
                 with torch.no_grad():
                     sd[k].copy_(sd_hf[k])
-
         return model
 
+    
+    def configure_optimizers(self, weight_decay, learning_rate, device):
+        param_dict = {pn: p for pn, p in self.named_parameters() if p.requires_grad}
+        #Create optim groups. Only 2D parameters will be decayed
+        #i.e. in matmuls and embedding. Layernorm and biases don't
+        decay_params = [p for pn, p in param_dict.items() if p.dim() >= 2]
+        nodecay_params = [p for pn, p in param_dict.items() if p.dim() < 2]
 
+        optim_groups = [{'params': decay_params, 'weight_decay': weight_decay}, 
+                        {'params': nodecay_params, 'weight_decay': 0.0}]
+
+        #Fused only available on cuda. Makes it faster by updating parameters all at once
+        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
+        use_fused = fused_available and 'cuda' in device
+        optimizer = torch.optim.AdamW(optim_groups, lr = learning_rate, betas = (0.90, 0.95), eps = 1e-8, fused = use_fused)
+        return optimizer
+
+class DataLoader:
+    def __init__(self, B, T):
+        self.B = B
+        self.T = T
+        self.enc = tiktoken.get_encoding('gpt2')
+        with open('../data/tiny-shakespeare.txt', 'r', encoding = 'utf-8') as f:
+            text = f.read()
+        self.tokens = self.enc.encode(text)
+        print(f'Number of tokens: {len(self.tokens)}')
+        self.start = 0
+
+    def get_batch(self):
+        B, T = self.B, self.T
+        if self.start + B * T >= len(self.tokens):
+            self.start = 0
+        buffer = torch.tensor(self.tokens[self.start:self.start + B*T + 1], device = device)
+        x, y = buffer[:-1].view(B, T), buffer[1:].view(B, T)
+        self.start += B * T
+        return x, y
+
+#Gradient accumulation to pass massive batches
+B = 4
+T = 256
+total_batch_size = B * T * 4 #2**19
+assert total_batch_size % (B * T) == 0
+grad_accum_steps = total_batch_size // (B * T)
+torch.set_float32_matmul_precision('high') #Uses TF32, 10 mantissa bits. Less precise than default FP32
+
+Loader = DataLoader(B, T)
+model = GPT(GPTConfig()).to(device)
+
+'''Model Training (Reproduced from details in gpt3 paper)
+- Linear warmup + cosine decay LR
+- Betas = (0.90, 0.95)
+- eps = 1e-8
+Not included: batch size scheduling. (Used because early big batches are wasted computing
+accurate gradients, since the model is still learning simple things) 
+'''
+max_lr = 6e-4
+min_lr = max_lr * 0.1
+warmup_steps = 10
+max_steps = 50
+
+def get_lr(step):
+    if step <= warmup_steps: #Linear warmup
+        m, b = (max_lr - min_lr)/warmup_steps, min_lr
+        lr = m * step + b
+    else: #Cosine
+        A, B, T, phi = (max_lr - min_lr)/2, (max_lr + min_lr)/2, (max_steps - warmup_steps), warmup_steps
+        lr = A * math.cos(math.pi/T * (step - phi)) + B
+    return lr
+
+
+#Training
+optimizer = model.configure_optimizers(weight_decay = 0.1, learning_rate = 6e-4, device = device)
+for step in range(max_steps):
+    t0 = time.time()
+    loss_accum = 0.0
+    optimizer.zero_grad()
+    lr = get_lr(step)
+    for param_groups in optimizer.param_groups:
+        param_groups['lr'] = lr
+    #accumulate gradients
+    for i in range(grad_accum_steps):
+        x, y = Loader.get_batch()
+        logits, loss = model(x, y)
+        loss = loss / grad_accum_steps
+        loss_accum += loss.detach()
+        loss.backward()
+    norm = nn.utils.clip_grad_norm_(model.parameters(), 1.0) #prevent model getting shocked by large gradients
+    optimizer.step()
+    torch.mps.synchronize()
+    t1 = time.time()
+    dt = (t1 - t0) * 1000
+    tokens_per_sec = (B * T * grad_accum_steps) / (t1 - t0)
+    print(f'step {step} | loss: {loss_accum.item():.4f} | norm: {norm.item():.2f} | dt: {dt:.0f} ms | tok/s: {tokens_per_sec:.0f}')
+
+    
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+'''
 Model = GPT.from_pretrained('gpt2')
 Model.eval()
 Model.to(device)
@@ -156,7 +298,7 @@ Model.to(device)
 num_return_sequences = 5
 max_length = 30
 
-import tiktoken
+#generate text
 enc = tiktoken.get_encoding('gpt2')
 tokens = enc.encode("Hello, I'm a language model,")
 tokens = torch.tensor(tokens, dtype = torch.int64) #(8, ) there are 8 tokens
@@ -166,7 +308,7 @@ x = tokens.to(device)
 torch.manual_seed(42)
 while x.size(1) < max_length:
     with torch.no_grad():
-        logits = Model(x) #(B, T, vocab_size)
+        logits, _ = Model(x) #(B, T, vocab_size)
         logits = logits[:, -1, :] #(B, vocab_size)
         probs = F.softmax(logits, -1)
         topk_probs, topk_indices = torch.topk(probs, 50, -1)
@@ -174,11 +316,12 @@ while x.size(1) < max_length:
         xcol = torch.gather(topk_indices, -1, ix)
         x = torch.cat([x, xcol], dim = 1)
 
-
 for row in x:
     tokens = row.tolist()
     sentence = enc.decode(tokens)
     print('>' + sentence)
+
+'''
 
 
 
