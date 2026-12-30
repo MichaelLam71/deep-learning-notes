@@ -6,16 +6,12 @@ import tiktoken
 import math
 import inspect
 import time
+import os
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+
 
 torch.manual_seed(1337)
-if torch.cuda.is_available():
-    device = 'cuda'
-elif torch.backends.mps.is_available():
-    device = 'mps'
-else:
-    device = 'cpu'
-print(f'using device: {device}')
-
 @dataclass
 class GPTConfig:
     block_size: int = 1024
@@ -203,38 +199,74 @@ class GPT(nn.Module):
         return optimizer
 
 class DataLoader:
-    def __init__(self, B, T):
+    def __init__(self, B, T, process_rank, num_process):
         self.B = B
         self.T = T
-        self.enc = tiktoken.get_encoding('gpt2')
+        self.process_rank = process_rank
+        self.num_process = num_process
+        
+        enc = tiktoken.get_encoding('gpt2')
         with open('../data/tiny-shakespeare.txt', 'r', encoding = 'utf-8') as f:
             text = f.read()
-        self.tokens = self.enc.encode(text)
-        print(f'Number of tokens: {len(self.tokens)}')
-        self.start = 0
+        self.tokens = enc.encode(text)
+        if self.process_rank == 0:
+            print(f'Number of tokens: {len(self.tokens)}')
+        self.start = process_rank * B * T
 
     def get_batch(self):
         B, T = self.B, self.T
-        if self.start + B * T >= len(self.tokens):
-            self.start = 0
+        if self.start + B * T * self.num_process >= len(self.tokens):
+            self.start = self.process_rank * B * T
         buffer = torch.tensor(self.tokens[self.start:self.start + B*T + 1], device = device)
         x, y = buffer[:-1].view(B, T), buffer[1:].view(B, T)
-        self.start += B * T
+        self.start += B * T * self.num_process #No interval is skipped or overlapping
         return x, y
+
+#DISTRIBUTED DATA PARALLEL
+ddp = int(os.environ.get('RANK', -1)) != -1
+
+if ddp: #using torchrun
+    ddp_rank = int(os.environ['RANK'])
+    ddp_local_rank = int(os.environ['LOCAL_RANK'])
+    ddp_world_size = int(os.environ['WORLD_SIZE'])
+    if torch.cuda.is_available():
+        backend = 'nccl'
+        device = f'cuda:{ddp_local_rank}'
+        torch.cuda.set_device(device)
+    else:
+        backend = 'gloo'
+        device = 'cpu'
+    dist.init_process_group(backend = backend)
+    master_process = ddp_rank == 0
+else: #not using torchrun
+    ddp_rank = 0
+    ddp_local_rank = 0
+    ddp_world_size = 1
+    master_process = True
+    device = 'cpu'
+    if torch.cuda.is_available():
+        device = 'cuda'
+    elif torch.backends.mps.is_available():
+        device = 'mps'
+    print(f'using device: {device}')
+
+device_type = 'cuda' if device.startswith('cuda') else device
 
 #Gradient accumulation to pass massive batches
 B = 4
 T = 256
 total_batch_size = B * T * 4 #2**19
-assert total_batch_size % (B * T) == 0
-grad_accum_steps = total_batch_size // (B * T)
+assert total_batch_size % (B * T * ddp_world_size) == 0
+grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
+if master_process:
+    print(f'total desired batch size: {total_batch_size}')
+    print(f'grad accum steps: {grad_accum_steps}')
  
-
-
-Loader = DataLoader(B, T)
-model = GPT(GPTConfig(vocab_size = 50304)) #+47 to get 50304, a much nicer number. Model learns to give extra tokens near-zero probability. (96ms -> 93ms)
+Loader = DataLoader(B, T, process_rank = ddp_rank, num_process = ddp_world_size)
+model = GPT(GPTConfig(vocab_size=50304, n_layer=2, n_embd=128, n_head=4))
+#+47 to get 50304, a much nicer number. Model learns to give extra tokens near-zero probability. (96ms -> 93ms)
 model.to(device)
-if device == 'cuda':
+if device_type == 'cuda':
     model = torch.compile(model) 
     # Reads the whole forward pass first, then fuses small operations into one kernel each,
     # so data goes to and from GPU memory fewer times. Also cuts Python overhead.
@@ -244,6 +276,14 @@ if device == 'cuda':
     # - Tensors stay FP32. Matmul in TF32
     # - Uses TF32, 10 mantissa bits. Less precise than default FP32.
     # - 1000ms -> 330ms
+
+if ddp:
+    if device.startswith('cuda'):
+        model = DDP(model, device_ids=[ddp_local_rank])
+    else:
+        model = DDP(model) #averages gradients of batches during backprop
+
+
 
 '''Model Training (Reproduced from details in gpt3 paper)
 - Linear warmup + cosine decay LR
@@ -266,9 +306,9 @@ def get_lr(step):
         lr = A * math.cos(math.pi/T * (step - phi)) + B
     return lr
 
-
 #Training
-optimizer = model.configure_optimizers(weight_decay = 0.1, learning_rate = 6e-4, device = device)
+raw_model = model.module if ddp else model
+optimizer = raw_model.configure_optimizers(weight_decay = 0.1, learning_rate = 6e-4, device = device)
 for step in range(max_steps):
     t0 = time.time()
     loss_accum = 0.0
@@ -276,28 +316,35 @@ for step in range(max_steps):
     lr = get_lr(step)
     for param_groups in optimizer.param_groups:
         param_groups['lr'] = lr
-    #accumulate gradients
-    for i in range(grad_accum_steps):
+    #accumulate gradients to fit larger batches
+    for micro_step in range(grad_accum_steps):
         x, y = Loader.get_batch()
-        with torch.autocast(device_type = device, dtype = torch.bfloat16, enabled = (device == 'cuda')): 
+        with torch.autocast(device_type = device_type, dtype = torch.bfloat16, enabled = (device_type == 'cuda')): 
         #matmul in bfloat16 (7 mantissa bits), weights stay FP32. 330ms -> 300ms
             logits, loss = model(x, y)
         loss = loss / grad_accum_steps
         loss_accum += loss.detach()
+        if ddp:
+            model.require_backward_grad_sync = (micro_step == grad_accum_steps - 1) #only averages gradients over all copies on the last batch, for efficiency 
         loss.backward()
+    if ddp:
+        dist.all_reduce(loss_accum, op = dist.ReduceOp.SUM) #average loss_accum over all copies. Can't use .AVG with gloo
+        loss_accum /= ddp_world_size 
     norm = nn.utils.clip_grad_norm_(model.parameters(), 1.0) #prevent model getting shocked by large gradients
     optimizer.step()
-    if device == 'cuda':
+    if device_type == 'cuda':
         torch.cuda.synchronize()
-    elif device == 'mps':
+    elif device_type == 'mps':
         torch.mps.synchronize()
     t1 = time.time()
     dt = (t1 - t0) * 1000
-    tokens_per_sec = (B * T * grad_accum_steps) / (t1 - t0)
-    print(f'step {step} | loss: {loss_accum.item():.4f} | norm: {norm.item():.2f} | dt: {dt:.0f} ms | tok/s: {tokens_per_sec:.0f}')
+    tokens_per_sec = (B * T * grad_accum_steps * ddp_world_size) / (t1 - t0)
+    if master_process:
+        print(f'step {step} | loss: {loss_accum.item():.4f} | norm: {norm.item():.2f} | dt: {dt:.0f} ms | tok/s: {tokens_per_sec:.0f}')
 
     
-
+if ddp:
+    dist.destroy_process_group()
 
 '''
 Model = GPT.from_pretrained('gpt2')
