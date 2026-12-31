@@ -290,7 +290,7 @@ if ddp:
 - Betas = (0.90, 0.95)
 - eps = 1e-8
 Not included: batch size scheduling. (Used because early big batches are wasted computing
-accurate gradients, since the model is still learning simple things) 
+accurate gradients, since the model is still learning simple things)
 '''
 max_lr = 6e-4
 min_lr = max_lr * 0.1
